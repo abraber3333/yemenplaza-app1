@@ -1,0 +1,139 @@
+name: Sync Yemen Plaza Products & SEO
+
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-products:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Fetch Products & Build SEO Pages
+        env:
+          BLOGGER_URL: "https://yemenplaza.blogspot.com"
+          SITE_URL: "https://yemenplaza.netlify.app"
+        run: |
+          node -e '
+          const fs = require("fs");
+          const https = require("https");
+
+          const feedUrl = process.env.BLOGGER_URL + "/feeds/posts/default?alt=json&max-results=500";
+          https.get(feedUrl, (res) => {
+            let raw = "";
+            res.on("data", chunk => raw += chunk);
+            res.on("end", () => {
+              const data = JSON.parse(raw);
+              const entries = (data.feed && data.feed.entry) || [];
+              if (!fs.existsSync("p")) fs.mkdirSync("p");
+
+              let sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
+              sitemap += `  <url><loc>${process.env.SITE_URL}/</loc><priority>1.0</priority></url>\n`;
+
+              const products = entries.map((e, idx) => {
+                const title = e.title.$t;
+                const content = e.content ? e.content.$t : "";
+                const idMatch = e.id.$t.match(/post-(\d+)/);
+                const id = idMatch ? idMatch[1] : String(idx + 1);
+
+                const images = [];
+                const imgRegex = /<img[^>]+src=["\x27]([^"\x27]+)["\x27]/gi;
+                let m;
+                while ((m = imgRegex.exec(content)) !== null) {
+                  let src = m[1].trim().replace(/\/s\d+(-c)?\//, "/s1600/").replace(/([?&])s=\d+/, "$1s=1600");
+                  if (!images.includes(src)) images.push(src);
+                }
+                const mainImg = images[0] || "https://blogger.googleusercontent.com/img/a/AVvXsEgr0hNnNS-5JuIFniIGybPWlQAtgmVTjUrR2b3RsiZR3h0zQT2-k77sCGXWrklKUF4O-MtgEx_5jyV3P-P-uCNZ131itiYev4asNLj6EM4IIHk2W5sOFwSQ9tA1-ILXAnz1PRdI8PTIl75h-d8U55rH4qLnUY0ZzI3tyeeysFGCp_sXMETv6PgfgQPSwCY";
+
+                const cleanText = content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+                const normText = (title + " " + cleanText).replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d));
+                const priceMatch = normText.match(/(\d+[\d,]*)\s*(ر\.ي|ريال|YER)/i);
+                const sarMatch = normText.match(/(\d+[\d,]*)\s*(ر\.س|سعودي|SAR)/i);
+                let price = 0;
+                if (priceMatch) price = parseInt(priceMatch[1].replace(/,/g, "")) || 0;
+                else if (sarMatch) price = (parseInt(sarMatch[1].replace(/,/g, "")) || 0) * 140;
+
+                const labels = e.category ? e.category.map(c => c.term) : ["منتجات متنوعة"];
+                const pageUrl = `${process.env.SITE_URL}/p/${id}.html`;
+                sitemap += `  <url><loc>${pageUrl}</loc><priority>0.8</priority></url>\n`;
+
+                const htmlPage = `<!DOCTYPE html>
+<html dir="rtl" lang="ar">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>${title} | يمن بلازا</title>
+  <meta name="description" content="${cleanText.substring(0, 155).replace(/"/g, "")}"/>
+  <meta name="robots" content="index, follow"/>
+  <meta property="og:site_name" content="يمن بلازا"/>
+  <meta property="og:type" content="product"/>
+  <meta property="og:title" content="${title}"/>
+  <meta property="og:description" content="${cleanText.substring(0, 155).replace(/"/g, "")}"/>
+  <meta property="og:image" content="${mainImg}"/>
+  <meta property="og:url" content="${pageUrl}"/>
+  <meta name="twitter:card" content="summary_large_image"/>
+  <link rel="canonical" href="${pageUrl}"/>
+  <script type="application/ld+json">${JSON.stringify({
+    "@context": "https://schema.org",
+    "@type": "Product",
+    "name": title,
+    "image": images.length ? images : [mainImg],
+    "description": cleanText.substring(0, 250),
+    "sku": id,
+    "brand": { "@type": "Brand", "name": "يمن بلازا" },
+    "offers": {
+      "@type": "Offer",
+      "priceCurrency": "YER",
+      "price": price,
+      "availability": "https://schema.org/InStock",
+      "url": pageUrl
+    }
+  })}</script>
+  <script>window.location.replace("../?product=${id}");</script>
+</head>
+<body>
+  <h1>${title}</h1>
+  <img src="${mainImg}" alt="${title}"/>
+  <p>${cleanText}</p>
+</body>
+</html>`;
+                fs.writeFileSync(`p/${id}.html`, htmlPage);
+
+                return {
+                  id,
+                  title,
+                  price,
+                  image: mainImg,
+                  images: images.length ? images : [mainImg],
+                  shortDesc: cleanText.substring(0, 140) + (cleanText.length > 140 ? "..." : ""),
+                  descFull: content,
+                  labels,
+                  url: `p/${id}.html`
+                };
+              });
+
+              sitemap += `</urlset>`;
+              fs.writeFileSync("products.json", JSON.stringify(products, null, 2));
+              fs.writeFileSync("sitemap.xml", sitemap);
+              fs.writeFileSync("robots.txt", "User-agent: *\nAllow: /\nSitemap: " + process.env.SITE_URL + "/sitemap.xml\n");
+            });
+          });
+          '
+
+      - name: Commit and Push to GitHub
+        run: |
+          git config user.name "YemenPlaza Bot"
+          git config user.email "bot@yemenplaza.local"
+          git add .
+          git diff --quiet && git diff --staged --quiet || (git commit -m "تحديث تلقائي لمنتجات يمن بلازا" && git push)
