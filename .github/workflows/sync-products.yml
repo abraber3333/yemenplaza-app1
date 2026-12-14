@@ -20,118 +20,154 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Fetch Products & Build SEO Pages
-        env:
-          BLOGGER_URL: "https://yemenplaza.blogspot.com"
-          SITE_URL: "https://yemenplaza.netlify.app"
+      - name: Create Sync Script
         run: |
-          node -e '
+          cat << 'EOF' > sync.js
           const fs = require("fs");
           const https = require("https");
 
-          const feedUrl = process.env.BLOGGER_URL + "/feeds/posts/default?alt=json&max-results=500";
+          const BLOGGER_URL = (process.env.BLOGGER_URL || "https://yemenplaza.blogspot.com").replace(/\/+$/, "");
+          const SITE_URL = (process.env.SITE_URL || "https://yemenplaza.netlify.app").replace(/\/+$/, "");
+          const feedUrl = BLOGGER_URL + "/feeds/posts/default?alt=json&max-results=500";
+
+          if (!fs.existsSync("p")) {
+            fs.mkdirSync("p", { recursive: true });
+          }
+
+          function buildStoreData(entries) {
+            let sitemap = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n';
+            sitemap += '  <url><loc>' + SITE_URL + '/</loc><priority>1.0</priority></url>\n';
+
+            const products = entries.map((e, idx) => {
+              const title = (e.title && e.title.$t) ? e.title.$t : ("منتج " + (idx + 1));
+              const content = e.content ? e.content.$t : (e.summary ? e.summary.$t : "");
+              const idRaw = (e.id && e.id.$t) ? e.id.$t : String(idx + 1);
+              const idMatch = idRaw.match(/post-(\d+)/);
+              const id = idMatch ? idMatch[1] : String(idx + 1);
+
+              const images = [];
+              const imgRegex = /<img[^>]+src=["']([^"']+)["']/gi;
+              let m;
+              while ((m = imgRegex.exec(content)) !== null) {
+                let src = m[1].trim().replace(/\/s\d+(-c)?\//, "/s1600/").replace(/([?&])s=\d+/, "$1s=1600");
+                if (!images.includes(src)) images.push(src);
+              }
+
+              const fallbackImg = "https://blogger.googleusercontent.com/img/a/AVvXsEgr0hNnNS-5JuIFniIGybPWlQAtgmVTjUrR2b3RsiZR3h0zQT2-k77sCGXWrklKUF4O-MtgEx_5jyV3P-P-uCNZ131itiYev4asNLj6EM4IIHk2W5sOFwSQ9tA1-ILXAnz1PRdI8PTIl75h-d8U55rH4qLnUY0ZzI3tyeeysFGCp_sXMETv6PgfgQPSwCY";
+              const mainImg = images[0] || fallbackImg;
+
+              const cleanText = content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+              const normText = (title + " " + cleanText).replace(/[٠-٩]/g, d => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+              const priceMatch = normText.match(/(\d+[\d,]*)\s*(ر\.ي|ريال|YER)/i);
+              const sarMatch = normText.match(/(\d+[\d,]*)\s*(ر\.س|سعودي|SAR)/i);
+
+              let price = 0;
+              if (priceMatch) price = parseInt(priceMatch[1].replace(/,/g, ""), 10) || 0;
+              else if (sarMatch) price = (parseInt(sarMatch[1].replace(/,/g, ""), 10) || 0) * 140;
+
+              const labels = e.category ? e.category.map(c => c.term) : ["منتجات متنوعة"];
+              const pageUrl = SITE_URL + "/p/" + id + ".html";
+              sitemap += '  <url><loc>' + pageUrl + '</loc><priority>0.8</priority></url>\n';
+
+              const safeTitle = title.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+              const safeAttrTitle = title.replace(/"/g, "&quot;");
+              const safeDesc = cleanText.substring(0, 155).replace(/"/g, "");
+              const safeBodyText = cleanText.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+              const jsonLd = JSON.stringify({
+                "@context": "https://schema.org",
+                "@type": "Product",
+                "name": title,
+                "image": images.length ? images : [mainImg],
+                "description": cleanText.substring(0, 250),
+                "sku": id,
+                "brand": { "@type": "Brand", "name": "يمن بلازا" },
+                "offers": {
+                  "@type": "Offer",
+                  "priceCurrency": "YER",
+                  "price": price,
+                  "availability": "https://schema.org/InStock",
+                  "url": pageUrl
+                }
+              });
+
+              const htmlPage = [
+                '<!DOCTYPE html>',
+                '<html dir="rtl" lang="ar">',
+                '<head>',
+                '  <meta charset="UTF-8"/>',
+                '  <meta name="viewport" content="width=device-width, initial-scale=1"/>',
+                '  <title>' + safeTitle + ' | يمن بلازا</title>',
+                '  <meta name="description" content="' + safeDesc + '"/>',
+                '  <meta name="robots" content="index, follow"/>',
+                '  <meta property="og:site_name" content="يمن بلازا"/>',
+                '  <meta property="og:type" content="product"/>',
+                '  <meta property="og:title" content="' + safeAttrTitle + '"/>',
+                '  <meta property="og:description" content="' + safeDesc + '"/>',
+                '  <meta property="og:image" content="' + mainImg + '"/>',
+                '  <meta property="og:url" content="' + pageUrl + '"/>',
+                '  <meta name="twitter:card" content="summary_large_image"/>',
+                '  <link rel="canonical" href="' + pageUrl + '"/>',
+                '  <script type="application/ld+json">' + jsonLd + '</script>',
+                '  <script>window.location.replace("../?product=' + id + '");</script>',
+                '</head>',
+                '<body>',
+                '  <h1>' + safeTitle + '</h1>',
+                '  <img src="' + mainImg + '" alt="' + safeAttrTitle + '"/>',
+                '  <p>' + safeBodyText + '</p>',
+                '</body>',
+                '</html>'
+              ].join("\n");
+
+              fs.writeFileSync("p/" + id + ".html", htmlPage);
+
+              return {
+                id,
+                title,
+                price,
+                image: mainImg,
+                images: images.length ? images : [mainImg],
+                shortDesc: cleanText.substring(0, 140) + (cleanText.length > 140 ? "..." : ""),
+                descFull: content,
+                labels,
+                url: "p/" + id + ".html"
+              };
+            });
+
+            sitemap += "</urlset>\n";
+            fs.writeFileSync("products.json", JSON.stringify(products, null, 2));
+            fs.writeFileSync("sitemap.xml", sitemap);
+            fs.writeFileSync("robots.txt", "User-agent: *\nAllow: /\nSitemap: " + SITE_URL + "/sitemap.xml\n");
+          }
+
           https.get(feedUrl, (res) => {
             let raw = "";
             res.on("data", chunk => raw += chunk);
             res.on("end", () => {
-              const data = JSON.parse(raw);
-              const entries = (data.feed && data.feed.entry) || [];
-              if (!fs.existsSync("p")) fs.mkdirSync("p");
-
-              let sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
-              sitemap += `  <url><loc>${process.env.SITE_URL}/</loc><priority>1.0</priority></url>\n`;
-
-              const products = entries.map((e, idx) => {
-                const title = e.title.$t;
-                const content = e.content ? e.content.$t : "";
-                const idMatch = e.id.$t.match(/post-(\d+)/);
-                const id = idMatch ? idMatch[1] : String(idx + 1);
-
-                const images = [];
-                const imgRegex = /<img[^>]+src=["\x27]([^"\x27]+)["\x27]/gi;
-                let m;
-                while ((m = imgRegex.exec(content)) !== null) {
-                  let src = m[1].trim().replace(/\/s\d+(-c)?\//, "/s1600/").replace(/([?&])s=\d+/, "$1s=1600");
-                  if (!images.includes(src)) images.push(src);
-                }
-                const mainImg = images[0] || "https://blogger.googleusercontent.com/img/a/AVvXsEgr0hNnNS-5JuIFniIGybPWlQAtgmVTjUrR2b3RsiZR3h0zQT2-k77sCGXWrklKUF4O-MtgEx_5jyV3P-P-uCNZ131itiYev4asNLj6EM4IIHk2W5sOFwSQ9tA1-ILXAnz1PRdI8PTIl75h-d8U55rH4qLnUY0ZzI3tyeeysFGCp_sXMETv6PgfgQPSwCY";
-
-                const cleanText = content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-                const normText = (title + " " + cleanText).replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d));
-                const priceMatch = normText.match(/(\d+[\d,]*)\s*(ر\.ي|ريال|YER)/i);
-                const sarMatch = normText.match(/(\d+[\d,]*)\s*(ر\.س|سعودي|SAR)/i);
-                let price = 0;
-                if (priceMatch) price = parseInt(priceMatch[1].replace(/,/g, "")) || 0;
-                else if (sarMatch) price = (parseInt(sarMatch[1].replace(/,/g, "")) || 0) * 140;
-
-                const labels = e.category ? e.category.map(c => c.term) : ["منتجات متنوعة"];
-                const pageUrl = `${process.env.SITE_URL}/p/${id}.html`;
-                sitemap += `  <url><loc>${pageUrl}</loc><priority>0.8</priority></url>\n`;
-
-                const htmlPage = `<!DOCTYPE html>
-<html dir="rtl" lang="ar">
-<head>
-  <meta charset="UTF-8"/>
-  <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>${title} | يمن بلازا</title>
-  <meta name="description" content="${cleanText.substring(0, 155).replace(/"/g, "")}"/>
-  <meta name="robots" content="index, follow"/>
-  <meta property="og:site_name" content="يمن بلازا"/>
-  <meta property="og:type" content="product"/>
-  <meta property="og:title" content="${title}"/>
-  <meta property="og:description" content="${cleanText.substring(0, 155).replace(/"/g, "")}"/>
-  <meta property="og:image" content="${mainImg}"/>
-  <meta property="og:url" content="${pageUrl}"/>
-  <meta name="twitter:card" content="summary_large_image"/>
-  <link rel="canonical" href="${pageUrl}"/>
-  <script type="application/ld+json">${JSON.stringify({
-    "@context": "https://schema.org",
-    "@type": "Product",
-    "name": title,
-    "image": images.length ? images : [mainImg],
-    "description": cleanText.substring(0, 250),
-    "sku": id,
-    "brand": { "@type": "Brand", "name": "يمن بلازا" },
-    "offers": {
-      "@type": "Offer",
-      "priceCurrency": "YER",
-      "price": price,
-      "availability": "https://schema.org/InStock",
-      "url": pageUrl
-    }
-  })}</script>
-  <script>window.location.replace("../?product=${id}");</script>
-</head>
-<body>
-  <h1>${title}</h1>
-  <img src="${mainImg}" alt="${title}"/>
-  <p>${cleanText}</p>
-</body>
-</html>`;
-                fs.writeFileSync(`p/${id}.html`, htmlPage);
-
-                return {
-                  id,
-                  title,
-                  price,
-                  image: mainImg,
-                  images: images.length ? images : [mainImg],
-                  shortDesc: cleanText.substring(0, 140) + (cleanText.length > 140 ? "..." : ""),
-                  descFull: content,
-                  labels,
-                  url: `p/${id}.html`
-                };
-              });
-
-              sitemap += `</urlset>`;
-              fs.writeFileSync("products.json", JSON.stringify(products, null, 2));
-              fs.writeFileSync("sitemap.xml", sitemap);
-              fs.writeFileSync("robots.txt", "User-agent: *\nAllow: /\nSitemap: " + process.env.SITE_URL + "/sitemap.xml\n");
+              try {
+                const data = JSON.parse(raw);
+                const entries = (data.feed && data.feed.entry) || [];
+                buildStoreData(entries);
+              } catch (err) {
+                console.log("Parse fallback:", err.message);
+                buildStoreData([]);
+              }
             });
+          }).on("error", (err) => {
+            console.log("Network fallback:", err.message);
+            buildStoreData([]);
           });
-          '
+          EOF
 
-      - name: Commit and Push to GitHub
+      - name: Run Sync Script
+        env:
+          BLOGGER_URL: "https://yemenplaza.blogspot.com"
+          SITE_URL: "https://yemenplaza.netlify.app"
+        run: |
+          node sync.js
+          rm -f sync.js
+
+      - name: Commit and Push Changes
         run: |
           git config user.name "YemenPlaza Bot"
           git config user.email "bot@yemenplaza.local"
